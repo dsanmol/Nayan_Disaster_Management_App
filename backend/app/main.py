@@ -92,6 +92,12 @@ class Mission(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
+class MissionResponder(Base):
+    __tablename__ = "mission_responders"
+    mission_id: Mapped[str] = mapped_column(ForeignKey("missions.id"), primary_key=True)
+    responder_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+
+
 class Shelter(Base):
     __tablename__ = "shelters"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -419,20 +425,25 @@ def create_staff_account(payload: RegisterIn, role: str = "RESPONDER", user: Use
     role = role.upper()
     if role not in {"ADMIN", "RESPONDER"}:
         raise HTTPException(422, "Staff role must be ADMIN or RESPONDER")
-    email = payload.email.strip().lower()
+    name, email = payload.name.strip(), payload.email.strip().lower()
+    if len(name) < 2:
+        raise HTTPException(422, "Enter a name with at least two characters")
     with Session.begin() as db:
         if db.scalar(select(User.id).where(User.email == email)):
             raise HTTPException(409, "An account already uses this email")
-        row = User(name=payload.name, email=email, password_hash=password_hash(payload.password), phone=payload.phone, role=role)
+        row = User(name=name, email=email, password_hash=password_hash(payload.password), phone=payload.phone, role=role)
         db.add(row)
         db.flush()
         return {"id": row.id, "name": row.name, "email": row.email, "role": row.role}
 
 
 @app.get("/api/admin/users")
-def list_staff_accounts(user: User = Depends(allow("ADMIN"))):
+def list_staff_accounts(role: Literal["ADMIN", "RESPONDER", "CITIZEN"] | None = None, user: User = Depends(allow("ADMIN"))):
     with Session() as db:
-        return [{"id": row.id, "name": row.name, "email": row.email, "phone": row.phone, "role": row.role} for row in db.scalars(select(User).order_by(User.name)).all()]
+        query = select(User).order_by(User.name)
+        if role:
+            query = query.where(User.role == role)
+        return [{"id": row.id, "name": row.name, "email": row.email, "phone": row.phone, "role": row.role} for row in db.scalars(query)]
 
 
 @app.get("/api/auth/me")
@@ -478,7 +489,7 @@ async def update_incident(incident_id: str, payload: StatusIn, user: User = Depe
     if payload.status not in {"Reported", "Assigned", "En route", "Arrived", "Resolved", "Cancelled"}:
         raise HTTPException(422, "Unsupported incident status")
     with Session.begin() as db:
-        item = db.get(Incident, incident_id)
+        item = db.get(Incident, incident_id, with_for_update=True)
         if not item:
             raise HTTPException(404, "Incident not found")
         linked_mission = db.scalar(select(Mission.id).where(Mission.incident_id == item.id).limit(1))
@@ -571,29 +582,47 @@ def update_shelter(shelter_id: int, payload: dict[str, Any], user: User = Depend
 @app.get("/api/missions")
 def list_missions(user: User = Depends(allow("ADMIN", "RESPONDER", "CITIZEN"))):
     with Session() as db:
-        rows = db.scalars(select(Mission).order_by(Mission.assigned_at.desc())).all()
+        query = (select(Mission, Incident, Resource.name)
+                 .join(Incident, Incident.id == Mission.incident_id)
+                 .outerjoin(Resource, Resource.id == Mission.resource_id)
+                 .order_by(Mission.assigned_at.desc()))
+        responders = {}
+        if user.role == "CITIZEN":
+            query = query.where(Mission.status != "Completed", Incident.status.not_in({"Resolved", "Cancelled"}))
+        else:
+            members = (select(MissionResponder.mission_id, User.id, User.name)
+                       .join(User, User.id == MissionResponder.responder_id)
+                       .order_by(User.name))
+            for mission_id, user_id, name in db.execute(members):
+                responders.setdefault(mission_id, []).append({"id": user_id, "name": name})
         result = []
-        for mission in rows:
-            incident = db.get(Incident, mission.incident_id)
-            if user.role == "CITIZEN" and (mission.status == "Completed" or not incident or incident.status in {"Resolved", "Cancelled"}):
-                continue
-            resource = db.get(Resource, mission.resource_id)
-            result.append({"id": mission.id, "incident_id": mission.incident_id, "incident_type": incident.type if incident else "Incident", "place": incident.place if incident else "", "resource_id": mission.resource_id, "unit": resource.name if resource else "Response team", "status": mission.status, "assigned_at": mission.assigned_at.isoformat()})
+        for mission, incident, unit in db.execute(query):
+            data = {"id": mission.id, "incident_id": incident.id, "incident_type": incident.type,
+                    "place": incident.place, "resource_id": mission.resource_id, "unit": unit or "Response team",
+                    "status": mission.status, "assigned_at": mission.assigned_at.isoformat()}
+            if user.role != "CITIZEN":
+                data["responders"] = responders.get(mission.id, [])
+            result.append(data)
         return result
 
 
 @app.post("/api/missions", status_code=201)
 async def assign_mission(payload: AssignmentIn, user: User = Depends(allow("ADMIN", "RESPONDER"))):
     with Session.begin() as db:
-        incident, resource = db.get(Incident, payload.incident_id), db.get(Resource, payload.resource_id)
+        incident = db.get(Incident, payload.incident_id, with_for_update=True)
+        resource = db.get(Resource, payload.resource_id, with_for_update=True)
         if not incident or not resource:
             raise HTTPException(404, "Incident or resource not found")
-        if incident.status != "Reported" or resource.status != "Available":
+        existing = db.scalar(select(Mission.id).where(Mission.incident_id == incident.id).limit(1))
+        if existing or incident.status in {"Resolved", "Cancelled"} or incident.unit != "Unassigned" or resource.status != "Available":
             raise HTTPException(409, "Only unassigned reports and available units can be assigned")
         n = db.scalar(select(Mission.id).order_by(Mission.id.desc()).limit(1))
         num = int(n.split("-")[-1]) + 1 if n else 1
         mission = Mission(id=f"MSN-{num:03d}", incident_id=incident.id, resource_id=resource.id, assigned_by=user.id, status="Assigned")
         db.add(mission)
+        if user.role == "RESPONDER":
+            db.flush()
+            db.add(MissionResponder(mission_id=mission.id, responder_id=user.id))
         incident.status, incident.unit = "Assigned", resource.name
         resource.status = "Assigned"
         db.add(IncidentUpdate(incident_id=incident.id, actor_id=user.id, status="Assigned", note=f"Assigned {resource.name}"))
@@ -602,17 +631,37 @@ async def assign_mission(payload: AssignmentIn, user: User = Depends(allow("ADMI
     return result
 
 
+@app.post("/api/missions/{mission_id}/join")
+async def join_mission(mission_id: str, user: User = Depends(allow("RESPONDER"))):
+    with Session.begin() as db:
+        mission = db.get(Mission, mission_id, with_for_update=True)
+        if not mission:
+            raise HTTPException(404, "Mission not found")
+        incident = db.get(Incident, mission.incident_id)
+        if not incident or incident.status in {"Resolved", "Cancelled"} or mission.status == "Completed":
+            raise HTTPException(409, "This mission is closed")
+        if db.get(MissionResponder, (mission.id, user.id)):
+            return {"id": mission.id, "joined": True}
+        db.add(MissionResponder(mission_id=mission.id, responder_id=user.id))
+        db.add(IncidentUpdate(incident_id=incident.id, actor_id=user.id, status=incident.status,
+                              note=f"Responder joined mission {mission.id}"))
+    await broadcast({"type": "mission.updated", "mission": {"id": mission_id}})
+    return {"id": mission_id, "joined": True}
+
+
 @app.patch("/api/missions/{mission_id}/status")
 async def update_mission(mission_id: str, payload: StatusIn, user: User = Depends(allow("ADMIN", "RESPONDER"))):
     transitions = {"Assigned": "En route", "En route": "Arrived", "Arrived": "Completed"}
     with Session.begin() as db:
-        mission = db.get(Mission, mission_id)
+        mission = db.get(Mission, mission_id, with_for_update=True)
         if not mission:
             raise HTTPException(404, "Mission not found")
         if payload.status != transitions.get(mission.status):
             raise HTTPException(409, f"Mission must advance from {mission.status} to {transitions.get(mission.status, 'closed')}")
         mission.status = payload.status
         incident, resource = db.get(Incident, mission.incident_id), db.get(Resource, mission.resource_id)
+        if not incident or incident.status in {"Resolved", "Cancelled"}:
+            raise HTTPException(409, "This incident is closed")
         if payload.status == "Completed":
             mission.completed_at = datetime.now(timezone.utc)
             incident.status, resource.status = "Resolved", "Available"
