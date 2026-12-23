@@ -9,6 +9,7 @@
   let registering = false;
   let leafletMap = null;
   let routeLayer = null;
+  let refreshSequence = 0;
   const $ = (id) => document.getElementById(id);
   const copy = (x) => JSON.parse(JSON.stringify(x));
   function mountAuthExperience() {
@@ -128,35 +129,106 @@
     latitude: i.latitude, longitude: i.longitude, desc: i.description
   });
   async function hydrate() {
-    const [incidents, resources, shelters, alerts] = await Promise.all([
-      api('/api/incidents'), api('/api/resources'), api('/api/shelters'), api('/api/alerts')
+    const sequence = ++refreshSequence;
+    const [incidents, resources, shelters, alerts, missions, analytics] = await Promise.all([
+      api('/api/incidents'), api('/api/resources'), api('/api/shelters'), api('/api/alerts'),
+      api('/api/missions'), profile.role === 'CITIZEN' ? null : api('/api/analytics')
     ]);
-    const missions = await api('/api/missions');
-    let analytics = null;
-    if (profile.role !== 'CITIZEN') {
-      analytics = await api('/api/analytics');
-      db._analytics = analytics;
-    }
+    if (sequence !== refreshSequence) return;
+    db._analytics = analytics;
     db.incidents = incidents.map(mapIncident);
     db.resources = resources.map((r) => ({ ...r, skill: r.skills, icon: r.type === 'Ambulance' ? '✚' : r.type === 'Fire team' ? '♨' : '⚑' }));
-    let intelligence = null;
-    if (profile.role !== 'CITIZEN') {
-      try { intelligence = await api('/api/intelligence/overview'); }
-      catch (error) { intelligence = { unavailable: true }; console.warn('Nayan intelligence panel unavailable:', error.message); }
-    }
-    db._intelligence = intelligence;
-    renderIntelligence(intelligence);
     db.shelters = shelters;
     db.alerts = alerts.map((a) => ({ title: `${a.title}${a.area && a.area !== 'District-wide' ? ` · ${a.area}` : ''}`, text: a.message, level: a.severity, time: new Date(a.created_at).toLocaleString() }));
-    db.missions = missions.map((m) => {
-      const incident = db.incidents.find((item) => item.id === m.incident_id);
-      const place = m.place || incident?.place || '';
-      return { id: m.id, incident_id: m.incident_id, incident: `${m.incident_id} · ${m.incident_type || incident?.type || 'Incident'}${place ? ` · ${place}` : ''}`, place, unit: m.unit, assigned: new Date(m.assigned_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), status: m.status };
-    });
-    localStorage.setItem('nayan-state', JSON.stringify(db));
+    db.missions = missions;
+    // Keep the staff roster and mission participants out of the shared browser cache.
+    delete db._intelligence;
+    saveDashboardState();
     prior = copy(db);
     render();
     if (leafletMap) drawMarkers();
+    if (profile.role !== 'CITIZEN') {
+      const intelligence = await api('/api/intelligence/overview').catch(() => ({ unavailable: true }));
+      if (sequence === refreshSequence) renderIntelligence(intelligence);
+    }
+  }
+  function profileBadge(user) {
+    if (user.role === 'ADMIN') return 'AD';
+    if (user.role === 'RESPONDER') return 'RS';
+    const names = user.name.trim().split(/\s+/);
+    const first = Array.from(names[0]);
+    const second = names.length > 1 ? Array.from(names.at(-1))[0] : first[1];
+    return [first[0], second].join('').toUpperCase() || 'C';
+  }
+  function setupResponders() {
+    const form = $('responderForm'), list = $('responderList'), message = $('responderMessage');
+    const submit = $('createResponder'), refresh = $('refreshResponders');
+    if (form.onsubmit) return;
+    let requestId = 0;
+    async function refreshRoster() {
+      const current = ++requestId;
+      refresh.disabled = true;
+      $('rosterCount').textContent = 'Loading accounts…';
+      try {
+        const accounts = await api('/api/admin/users?role=RESPONDER', { cache: 'no-store' });
+        if (current !== requestId) return;
+        const responders = accounts.filter((row) => row.role === 'RESPONDER');
+        $('rosterCount').textContent = `${responders.length} registered`;
+        list.innerHTML = responders.map((row) =>
+          `<li><div class="avatar" aria-hidden="true">RS</div><div><b>${esc(row.name)}</b>
+            <span class="responder-email">${esc(row.email)}</span></div></li>`
+        ).join('') || '<li>No responders yet. Add the first account using the form.</li>';
+      } catch {
+        if (current === requestId) $('rosterCount').textContent = 'Could not load accounts. Select Refresh to retry.';
+      } finally {
+        if (current === requestId) refresh.disabled = false;
+      }
+    }
+    refresh.onclick = refreshRoster;
+    document.querySelector('[data-view="responders"]').addEventListener('click', refreshRoster);
+    document.querySelectorAll('.nav-item:not([data-view="responders"]), #notificationBtn').forEach((item) => {
+      item.addEventListener('click', () => {
+        form.reset();
+        message.textContent = '';
+      });
+    });
+    form.onsubmit = async (event) => {
+      event.preventDefault();
+      if (profile?.role !== 'ADMIN' || submit.disabled) return;
+      const name = $('responderName').value.trim(), email = $('responderEmail').value.trim();
+      message.classList.add('error');
+      if (name.length < 2) {
+        message.textContent = 'Enter a name with at least two characters.';
+        $('responderName').focus();
+        return;
+      }
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+        message.textContent = 'Enter a valid email address.';
+        $('responderEmail').focus();
+        return;
+      }
+      message.textContent = '';
+      submit.disabled = true;
+      submit.textContent = 'Adding responder…';
+      try {
+        const account = await api('/api/admin/users?role=RESPONDER', {
+          method: 'POST', body: JSON.stringify({ name, email, password: $('responderPassword').value })
+        });
+        form.reset();
+        message.classList.remove('error');
+        message.textContent = `${account.name} can now sign in as a Responder with ${account.email}.`;
+        await refreshRoster();
+      } catch (error) {
+        message.textContent = error.status === 422
+          ? 'Check the name, email and password length (10 to 128 characters).'
+          : error.status === 409 ? 'This email is already registered. Use a different email address.'
+          : error.status === 401 ? 'Your session expired. Sign in again.'
+          : 'Could not add the responder. Please try again.';
+      } finally {
+        submit.disabled = false;
+        submit.textContent = 'Add responder';
+      }
+    };
   }
   function configureRole() {
     document.body.classList.toggle('citizen-mode', profile.role === 'CITIZEN');
@@ -164,16 +236,20 @@
     if (!document.getElementById('roleViewStyles')) {
       const style = document.createElement('style');
       style.id = 'roleViewStyles';
-      style.textContent = '.citizen-mode #incidentsTable .table-action,.citizen-mode #missionsTable .btn{display:none!important}.citizen-mode #view-missions .panel-title .live,.citizen-mode #view-missions th:last-child,.citizen-mode #missionsTable td:last-child{display:none!important}';
+      style.textContent = '.citizen-mode #incidentsTable .table-action{display:none!important}';
       document.head.append(style);
     }
     document.querySelector('.profile b').textContent = profile.name;
     document.querySelector('.profile span').textContent = profile.role[0] + profile.role.slice(1).toLowerCase();
+    const badge = profileBadge(profile);
+    document.querySelectorAll('.profile .avatar, .top-right .avatar').forEach((el) => { el.textContent = badge; });
     document.querySelectorAll('.nav-item').forEach((item) => {
       const v = item.dataset.view;
-      item.classList.toggle('hidden', profile.role === 'CITIZEN' && ['resources', 'analytics'].includes(v));
-      item.classList.toggle('hidden', profile.role === 'RESPONDER' && ['resources'].includes(v));
+      const adminOnly = ['resources', 'responders'].includes(v);
+      item.classList.toggle('hidden', (adminOnly && profile.role !== 'ADMIN') || (v === 'analytics' && profile.role === 'CITIZEN'));
     });
+    $('view-responders').classList.toggle('hidden', profile.role !== 'ADMIN');
+    if (profile.role === 'ADMIN') setupResponders();
     if (profile.role !== 'ADMIN') {
       document.querySelectorAll('[data-modal="resource"],[data-modal="shelter"],[data-modal="alert"],#exportBtn').forEach((el) => el.classList.add('hidden'));
     }
@@ -189,22 +265,14 @@
         if (db.missions.some((mission) => mission.incident_id === id)) return toast('This incident status follows mission progress in Mission Control.');
         return originalCycleIncident?.(id);
       };
-      window.advanceMission = async (id) => {
-        if (profile?.role === 'CITIZEN') return toast('Mission progress is updated by the response team.');
-        const mission = db.missions.find((item) => item.id === id);
-        const next = { Assigned: 'En route', 'En route': 'Arrived', Arrived: 'Completed' }[mission?.status];
-        if (!mission || !next) return toast('This mission has no further status step.');
-        try {
-          await api(`/api/missions/${encodeURIComponent(id)}/status`, { method: 'PATCH', body: JSON.stringify({ status: next }) });
-          await hydrate();
-          toast(`${id} · ${next}; linked incident status updated`);
-        } catch (error) { toast(`Mission update failed: ${error.message}`); }
-      };
       window.nayanCitizenActionGuard = true;
     }
     if (!document.getElementById('logoutBtn')) {
       const b = document.createElement('button'); b.id = 'logoutBtn'; b.className = 'iconbtn'; b.textContent = 'Sign out';
-      b.onclick = () => { localStorage.removeItem('nayan-token'); localStorage.removeItem('nayan-user'); location.reload(); };
+      b.onclick = () => {
+        for (const key of ['nayan-token', 'nayan-user', 'nayan-state']) localStorage.removeItem(key);
+        location.reload();
+      };
       document.querySelector('.top-right').prepend(b);
     }
   }
@@ -238,9 +306,10 @@
     finally { $('authSubmit').disabled = false; }
   };
   async function enterApp() {
-    window.nayanRemote = { persist, role: profile.role };
-    configureRole(); await hydrate(); $('authScreen').classList.add('hidden');
-    installMap(); addRouteActions(); addPhotoControl(); setupMissionAssignment();
+    window.nayanRemote = { persist, renderMissions, role: profile.role };
+    configureRole(); setupMissionAssignment();
+    await hydrate(); $('authScreen').classList.add('hidden');
+    installMap(); addPhotoControl();
     startSocket();
   }
   async function persistChanges() {
@@ -265,21 +334,6 @@
       }
       for (const s of db.shelters) if (!before.shelters.some((x) => x.name === s.name)) await api('/api/shelters', { method: 'POST', body: JSON.stringify({ name: s.name, place: s.place, capacity: Number(s.capacity), occupied: Number(s.occupied) || 0 }) });
       for (const a of db.alerts) if (!before.alerts.some((x) => x.title === a.title)) await api('/api/alerts', { method: 'POST', body: JSON.stringify({ title: a.title, message: a.text, severity: a.level, area: a.title.split(' · ').slice(1).join(' · ') || 'District-wide' }) });
-      for (const m of db.missions) {
-        const old = before.missions.find((x) => x.id === m.id);
-        if (!old) {
-          const resource = db.resources.find((r) => r.name === m.unit), incidentId = m.incident_id || m.incident.split(' · ')[0];
-          if (resource?.id) await api('/api/missions', { method: 'POST', body: JSON.stringify({ incident_id: incidentId, resource_id: resource.id }) });
-        }
-      }
-    }
-    if (profile.role !== 'CITIZEN') {
-      for (const mission of db.missions) {
-        const old = before.missions.find((x) => x.id === mission.id);
-        if (old && old.status !== mission.status) {
-          await api(`/api/missions/${encodeURIComponent(mission.id)}/status`, { method: 'PATCH', body: JSON.stringify({ status: mission.status }) });
-        }
-      }
     }
     await hydrate();
   }
@@ -375,20 +429,79 @@
       toast(`${route.distance_km} km · ${route.duration_minutes} min · ${route.provider}`);
     } catch (error) { toast(error.message); }
   }
-  function addRouteActions() {
-    const table = $('missionsTable'); if (!table) return;
-    const observer = new MutationObserver(() => {
-      table.querySelectorAll('tr').forEach((row, index) => {
-        const cell = row.lastElementChild;
-        if (!cell || cell.querySelector('.route-btn')) return;
-        const mission = db.missions[index], resource = mission && db.resources.find((r) => r.name === mission.unit);
-        if (!mission || !resource) return;
-        const button = document.createElement('button'); button.className = 'btn route-btn'; button.textContent = 'Route';
-        button.onclick = () => drawRoute(mission.incident_id || mission.incident.split(' · ')[0], resource.id);
-        cell.append(button);
-      });
+  const missionSteps = {
+    Assigned: { label: 'Dispatch', next: 'En route' },
+    'En route': { label: 'Mark arrived', next: 'Arrived' },
+    Arrived: { label: 'Complete', next: 'Completed' }
+  };
+  function incidentRows() {
+    // The API returns the newest mission first. Keep one row per incident.
+    const byIncident = new Map();
+    for (const mission of db.missions) {
+      if (!byIncident.has(mission.incident_id)) byIncident.set(mission.incident_id, mission);
+    }
+    return db.incidents.map((incident) => {
+      const mission = byIncident.get(incident.id);
+      const closed = ['Resolved', 'Cancelled'].includes(incident.status) || mission?.status === 'Completed';
+      const unassigned = !mission && !closed && incident.unit === 'Unassigned';
+      const joined = mission?.responders?.some((person) => person.id === profile.id);
+      return { incident, mission, closed, unassigned, joined };
+    }).sort((a, b) => Number(a.closed) - Number(b.closed) || b.incident.score - a.incident.score);
+  }
+  function missionActions({mission, closed, unassigned, joined}) {
+    const responder = profile.role === 'RESPONDER';
+    if (closed) return '<span class="sub-cell">Closed</span>';
+    if (unassigned) {
+      return `<button class="btn primary" data-action="assign">${responder ? 'Respond' : 'Assign unit'}</button>`;
+    }
+    if (!mission) return '<span class="sub-cell">No linked mission</span>';
+    const step = missionSteps[mission.status];
+    const actions = [];
+    if (responder && !joined) actions.push('<button class="btn primary" data-action="join">Join mission</button>');
+    if (responder && joined) actions.push('<span class="joined">Joined</span>');
+    if (step) actions.push(`<button class="btn" data-action="advance" data-next="${step.next}">${step.label}</button>`);
+    actions.push('<button class="btn" data-action="route">Route</button>');
+    return actions.join('');
+  }
+  function renderMissions() {
+    const staff = ['ADMIN', 'RESPONDER'].includes(profile.role);
+    const allRows = incidentRows();
+    const active = allRows.filter((row) => row.mission && !row.closed);
+    const rows = staff ? allRows : active;
+    const available = db.resources.filter((r) => r.status === 'Available').length;
+    $('missionMetrics').innerHTML =
+      (staff ? metric('Unassigned', rows.filter((r) => r.unassigned).length, 'reports waiting for a unit', '⌖')
+             : metric('Awaiting dispatch', active.filter((r) => r.mission.status === 'Assigned').length, 'teams preparing to leave', '◷')) +
+      metric('Active missions', active.length, 'teams assigned or on scene', '➤') +
+      metric('En route', active.filter((r) => r.mission.status === 'En route').length, 'teams travelling to incidents', '⌖') +
+      metric('Available units', available, 'ready for assignment', '♧');
+    const filter = staff ? $('missionFilter').value : 'active';
+    const query = staff ? $('missionSearch').value.trim().toLowerCase() : '';
+    const visible = rows.filter(({ incident, mission, closed, unassigned, joined }) => {
+      if (filter === 'unassigned' && !unassigned) return false;
+      if (filter === 'active' && (closed || !mission)) return false;
+      if (filter === 'closed' && !closed) return false;
+      if (filter === 'mine' && (!joined || closed)) return false;
+      return !query || [incident.id, incident.type, incident.place, mission?.id, mission?.unit, incident.unit]
+        .some((part) => part?.toLowerCase().includes(query));
     });
-    observer.observe(table, { childList: true, subtree: true });
+    $('missionCount').textContent = `${visible.length} of ${rows.length} ${staff ? 'incidents' : 'active missions'}`;
+    $('missionsTable').innerHTML = visible.map((row) => {
+      const { incident: i, mission: m, closed } = row;
+      const time = m && new Date(m.assigned_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      const names = staff ? m?.responders?.map((person) => esc(person.name)).join(', ') : '';
+      const status = closed ? (i.status === 'Cancelled' ? 'Cancelled' : 'Resolved') : (m?.status || i.status);
+      return `<tr data-incident-id="${esc(i.id)}" data-mission-id="${esc(m?.id || '')}" class="${closed ? 'mission-closed' : ''}">
+        <td><div class="type-cell">${esc(i.type)}</div><div>${esc(i.place)}</div>
+          <div class="sub-cell">${esc(i.id)} · ${esc(i.people)} affected${i.medical ? ' · Medical' : ''}</div></td>
+        <td><span class="severity ${esc(sevClass(i.severity))}">${esc(i.severity)} · ${esc(i.score)}</span></td>
+        <td><b>${esc(m?.unit || i.unit || 'Unassigned')}</b>
+          ${m ? `<div class="sub-cell">${esc(m.id)} · ${esc(time)}</div>` : ''}
+          ${names ? `<div class="sub-cell">Responders · ${names}</div>` : ''}</td>
+        <td><span class="status ${closed ? 'resolved' : m ? 'assigned' : ''}">${esc(status)}</span></td>
+        ${staff ? `<td class="mission-controls"><div class="mission-actions">${missionActions(row)}</div></td>` : ''}
+      </tr>`;
+    }).join('') || `<tr><td colspan="${staff ? 5 : 4}" class="empty-row">${!staff ? 'No active missions.' : rows.length ? 'No incidents match these filters.' : 'No incidents reported yet.'}</td></tr>`;
   }
   function addPhotoControl() {
     document.addEventListener('click', (event) => {
@@ -443,7 +556,7 @@
             const submittedIncident = db.incidents[0]?.id !== previousFirstIncidentId ? db.incidents[0] : null;
             if (submittedIncident && Number.isFinite(latitude) && Number.isFinite(longitude)) {
               submittedIncident.latitude = latitude; submittedIncident.longitude = longitude;
-              localStorage.setItem('nayan-state', JSON.stringify(db));
+              saveDashboardState();
               if (leafletMap) { drawMarkers(); leafletMap.panTo([latitude, longitude]); }
             }
           };
@@ -471,33 +584,90 @@
   function setupMissionAssignment() {
     const button = $('assignBtn');
     if (!button || button.dataset.manualAssignmentReady || !['ADMIN', 'RESPONDER'].includes(profile?.role)) return;
+    const responder = profile.role === 'RESPONDER';
+    $('missionHeading').textContent = 'Incident response';
+    $('missionIntro').textContent = responder
+      ? 'Choose a report to respond to, or join a team already on a mission.'
+      : 'Assign a unit to a new report or follow an existing mission.';
+    $('missionFilters').classList.remove('hidden');
+    $('missionActionHeading').classList.remove('hidden');
+    button.classList.remove('hidden');
+    if (responder) $('missionFilter').add(new Option('My active missions', 'mine'));
+    $('missionSearch').oninput = renderMissions;
+    $('missionFilter').onchange = renderMissions;
     const backdrop = document.createElement('div'); backdrop.id = 'dispatchDialog'; backdrop.className = 'dispatch-backdrop';
     backdrop.innerHTML = '<section class="dispatch-card" role="dialog" aria-modal="true" aria-labelledby="dispatchTitle"><div class="dispatch-head"><div><h2 id="dispatchTitle">Assign a response unit</h2><small style="display:block;margin-top:4px;color:#768390;font-size:11px">Choose the incident and available unit. Suggestions never assign automatically.</small></div><button type="button" data-close-dispatch aria-label="Close">×</button></div><form class="dispatch-form" id="dispatchForm"><div><label for="dispatchIncident">Incident</label><select id="dispatchIncident" required><option value="">Choose an unassigned incident</option></select></div><div class="dispatch-hint" id="dispatchSuggestions">Choose an incident to see optional ranked unit suggestions.</div><div><label for="dispatchResource">Response unit</label><select id="dispatchResource" required><option value="">Choose a response unit</option></select></div><div class="dispatch-error" id="dispatchError" role="status" aria-live="polite"></div></form><div class="dispatch-actions"><button type="button" class="btn" data-close-dispatch>Cancel</button><button type="submit" form="dispatchForm" class="btn primary" id="confirmDispatch">Assign selected unit</button></div></section>';
     document.body.append(backdrop);
     const form = $('dispatchForm'), incidentSelect = $('dispatchIncident'), resourceSelect = $('dispatchResource');
+    const confirmLabel = responder ? 'Assign unit and join' : 'Assign selected unit';
+    $('confirmDispatch').textContent = confirmLabel;
+    if (responder) {
+      backdrop.querySelector('.dispatch-head small').textContent =
+        'Choose a unit to join this response. For a report that already has a unit, use Join mission in the incident list.';
+    }
     const close = () => backdrop.classList.remove('show');
     const setOptions = (select, placeholder, rows, labelFor) => {
       select.replaceChildren(new Option(placeholder, ''));
       rows.forEach((row) => select.add(new Option(labelFor(row), String(row.id))));
     };
-    const open = () => {
-      const incidents = db.incidents.filter((item) => item.status === 'Reported' && !db.missions.some((mission) => mission.incident_id === item.id));
+    const open = (incidentId) => {
+      const rows = incidentRows();
       const resources = db.resources.filter((item) => item.status === 'Available');
-      setOptions(incidentSelect, 'Choose an unassigned incident', incidents, (item) => `${item.id} · ${item.type} · ${item.place}`);
+      incidentSelect.replaceChildren(new Option('Choose an unassigned incident', ''));
+      for (const {incident, mission, unassigned, closed} of rows) {
+        const label = closed ? 'Closed' : unassigned ? 'Unassigned' : (mission?.unit || incident.status);
+        const option = new Option(`${incident.id} · ${incident.type} · ${incident.place} · ${label}`, incident.id);
+        option.disabled = !unassigned;
+        incidentSelect.add(option);
+      }
       setOptions(resourceSelect, 'Choose a response unit', resources, (item) => `${item.name} · ${item.type} · ${item.base}`);
       $('dispatchError').textContent = '';
-      $('dispatchSuggestions').textContent = incidents.length ? 'Choose an incident to see optional ranked unit suggestions. You must select and confirm a unit.' : 'There are no unassigned incidents available to dispatch.';
+      const canAssign = rows.some((row) => row.unassigned);
+      $('dispatchSuggestions').textContent = canAssign ? 'Select an unassigned incident to see unit suggestions.' : 'All reports are already assigned or closed.';
+      $('confirmDispatch').disabled = !canAssign || !resources.length;
       if (!resources.length) $('dispatchError').textContent = 'There are no available response units right now.';
       backdrop.classList.add('show');
+      if (incidentId) {
+        incidentSelect.value = incidentId;
+        incidentSelect.dispatchEvent(new Event('change'));
+      }
+      (incidentId ? resourceSelect : incidentSelect).focus();
     };
-    button.onclick = open;
+    button.onclick = () => open();
     button.dataset.manualAssignmentReady = 'true';
+    $('missionsTable').onclick = async (event) => {
+      const actionButton = event.target.closest('button[data-action]');
+      if (!actionButton || actionButton.disabled) return;
+      const {incidentId, missionId} = actionButton.closest('tr').dataset;
+      const {action, next} = actionButton.dataset;
+      if (action === 'assign') return open(incidentId);
+      const mission = db.missions.find((m) => m.id === missionId && m.incident_id === incidentId);
+      if (!mission) return;
+      if (action === 'route') return drawRoute(incidentId, mission.resource_id);
+      actionButton.disabled = true;
+      const path = `/api/missions/${encodeURIComponent(missionId)}`;
+      try {
+        if (action === 'join' && responder) {
+          await api(`${path}/join`, { method: 'POST' });
+          toast(`You joined ${mission.unit} on ${incidentId}.`);
+        } else if (action === 'advance' && next) {
+          await api(`${path}/status`, { method: 'PATCH', body: JSON.stringify({status: next}) });
+          toast(`${incidentId} · ${next === 'Completed' ? 'Resolved' : next}`);
+        }
+      } catch (error) {
+        toast(`Could not update mission. ${error.message}`);
+      } finally {
+        await hydrate().catch(() => toast('Could not refresh missions. Reload to see the latest status.'));
+        actionButton.disabled = false;
+      }
+    };
     backdrop.querySelectorAll('[data-close-dispatch]').forEach((el) => el.addEventListener('click', close));
     backdrop.addEventListener('click', (event) => { if (event.target === backdrop) close(); });
     document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && backdrop.classList.contains('show')) close(); });
     incidentSelect.addEventListener('change', async () => {
       const incidentId = incidentSelect.value, container = $('dispatchSuggestions');
       resourceSelect.value = '';
+      $('dispatchError').textContent = resourceSelect.options.length > 1 ? '' : 'There are no available response units right now.';
       if (!incidentId) { container.textContent = 'Choose an incident to see optional ranked unit suggestions. You must select and confirm a unit.'; return; }
       container.textContent = 'Calculating optional capability and distance rankings…';
       try {
@@ -505,22 +675,36 @@
         if (incidentSelect.value !== incidentId) return;
         if (!result.recommendations.length) { container.textContent = 'No available unit can be recommended. You may still choose any available unit from the list.'; return; }
         container.innerHTML = '<strong>Optional unit suggestions · you make the assignment</strong>' + result.recommendations.map((item) => `<div class="dispatch-suggestion"><span><b>${esc(item.name)}</b><small>${esc(item.distance_km)} km · ${esc(item.reason)}</small></span><button type="button" class="btn" data-select-resource="${Number(item.resource_id)}">Choose</button></div>`).join('');
-        container.querySelectorAll('[data-select-resource]').forEach((choose) => choose.addEventListener('click', () => { resourceSelect.value = choose.dataset.selectResource; $('dispatchError').textContent = 'Suggestion selected. Press “Assign selected unit” to confirm.'; }));
-      } catch (error) { container.textContent = `Suggestions unavailable: ${error.message}. You can still choose any available unit.`; }
+        container.querySelectorAll('[data-select-resource]').forEach((choose) => choose.addEventListener('click', () => {
+          resourceSelect.value = choose.dataset.selectResource;
+          $('dispatchError').textContent = `Suggestion selected. Press “${confirmLabel}” to confirm.`;
+        }));
+      } catch (error) {
+        if (incidentSelect.value === incidentId) container.textContent = 'Suggestions unavailable. You can still choose any available unit.';
+      }
     });
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
-      if (!form.reportValidity()) return;
+      if ($('confirmDispatch').disabled || !form.reportValidity()) return;
       const incidentId = incidentSelect.value, resourceId = Number(resourceSelect.value);
       const resource = db.resources.find((item) => Number(item.id) === resourceId);
       const submit = $('confirmDispatch'); submit.disabled = true; submit.textContent = 'Assigning…'; $('dispatchError').textContent = '';
       try {
         const result = await api('/api/missions', { method: 'POST', body: JSON.stringify({ incident_id: incidentId, resource_id: resourceId }) });
         close();
-        await hydrate();
-        toast(`${result.id} created · ${resource?.name || 'Response unit'} assigned by ${profile.role.toLowerCase()}`);
-      } catch (error) { $('dispatchError').textContent = `Could not assign this unit: ${error.message}`; }
-      finally { submit.disabled = false; submit.textContent = 'Assign selected unit'; }
+        if ($('missionFilter').value === 'unassigned') $('missionFilter').value = responder ? 'mine' : 'active';
+        toast(`${result.id} created · ${resource?.name || 'Response unit'} assigned${responder ? ' · You joined' : ''}`);
+        await hydrate().catch(() => toast('Unit assigned. Reload to see the latest status.'));
+      } catch (error) {
+        if (error.status === 409) {
+          close();
+          toast('The incident or unit is no longer available. Choose again.');
+          await hydrate().catch(() => toast('Reload to see the latest assignments.'));
+        } else {
+          $('dispatchError').textContent = `Could not assign this unit: ${error.message}`;
+        }
+      }
+      finally { submit.disabled = false; submit.textContent = confirmLabel; }
     });
   }
   async function boot() {
@@ -535,7 +719,7 @@
       const mapSubheading = document.querySelector('#view-overview .panel-title small');
       if (mapSubheading) mapSubheading.textContent = 'Live operational picture · Bhopal, Madhya Pradesh';
       if (token) {
-        profile = JSON.parse(localStorage.getItem('nayan-user') || 'null') || await api('/api/auth/me');
+        profile = await api('/api/auth/me');
         await enterApp();
       }
     } catch (error) {

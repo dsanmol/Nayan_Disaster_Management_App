@@ -23,7 +23,14 @@ These shared accounts are seeded only when `NAYAN_DEMO_MODE=true` (the default f
 - Responder: `responder@nayan.demo` / `Responder123`
 - Citizen: `citizen@nayan.demo` / `CitizenDemo123`
 
-New public registrations receive the Citizen role. Administrators can create staff accounts through `POST /api/admin/users`. Change demo passwords and set a unique `NAYAN_JWT_SECRET` before exposing any instance publicly.
+New public registrations receive the Citizen role. Change demo passwords and set a unique `NAYAN_JWT_SECRET` before exposing any instance publicly.
+
+## Add responders and coordinate missions
+
+1. Sign in as an administrator and open **Responders**. Enter the responder's full name, unique email and a password of 10–128 characters. Select **Add responder**. The roster lists names and emails. Share the password privately with the responder.
+2. The responder selects **Responder** on the sign-in screen. Both profile badges show **RS** for responders, **AD** for administrators and the first and last initials for citizens. A single name uses its first two letters.
+3. **Missions → All incidents** shows every report to staff. Search by ID, type, location or unit. To start a response, select **Respond** (or **Assign unit** for admins), choose an available unit and confirm. A responder who assigns a unit joins that mission.
+4. To help an existing team, select **Join mission**. This keeps the current unit and progress. Use **My active missions** to find your responses. Staff can see who joined. Citizens see active units and progress without staff names or controls. Closed incidents remain visible to staff in Mission Control.
 
 ## Included workflows
 
